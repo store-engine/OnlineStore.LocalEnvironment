@@ -1,0 +1,247 @@
+﻿version: '3.8'
+
+services:
+  postgres:
+    image: postgres:13.3
+    container_name: postgres
+    environment:
+      POSTGRES_DB: "estoreAuthDB"
+      POSTGRES_USER: "estoreuser"
+      POSTGRES_PASSWORD: "YOUR_LOCAL_PASSWORD"
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - estore-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U estoreuser -d estoreAuthDB"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # Kafka in KRaft mode (no Zookeeper required)
+  # Matches your Kubernetes (Strimzi KRaft) setup
+
+  kafka:
+    image: apache/kafka:3.8.1
+    container_name: kafka
+    hostname: kafka
+    ports:
+      - "9092:9092"
+      - "9093:9093"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_DEFAULT_REPLICATION_FACTOR: 1
+      KAFKA_MIN_INSYNC_REPLICAS: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    networks:
+      - estore-net
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 40s
+
+  redis:
+    image: redis:7.2-alpine
+    container_name: redis
+    command: redis-server --requirepass YOUR_LOCAL_PASSWORD
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - estore-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "--raw", "incr", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  onlinestore.auth-service:
+    image: ${DOCKER_REGISTRY}/onlinestore.authservice.api:latest
+    pull_policy: always
+    container_name: onlinestore.authservice.api
+    environment:
+      - ASPNETCORE_ENVIRONMENT=Development
+      - ASPNETCORE_URLS=http://+:5001;https://+:7001;
+      - ASPNETCORE_Kestrel__Certificates__Default__Password=YOUR_CERT_PASSWORD
+      - ASPNETCORE_Kestrel__Certificates__Default__Path=/https/aspnetapp.pfx
+      - APP_ADDRESS=http://localhost:8080
+      - CORS_ORIGINS=http://localhost:5000;http://host.docker.internal:5000
+      - CONNECTION_STRING=Host=postgres;Port=5432;Database=estoreAuthDB;Username=estoreuser;Password=YOUR_LOCAL_PASSWORD
+    ports:
+      - '5001:5001'
+      - '7001:7001'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks:
+      - estore-net
+    volumes:
+      - ~/.aspnet/https:/https:ro
+
+  onlinestore.product-service:
+    image: ${DOCKER_REGISTRY}/onlinestore.productservice.api:latest
+    pull_policy: always
+    container_name: onlinestore.productservice.api
+    environment:
+      - ASPNETCORE_ENVIRONMENT=Development
+      - MNG_GRPC_URL=https://onlinestore.manager-service:7003/
+      - ASPNETCORE_URLS=http://+:5002;https://+:7002;
+      - ASPNETCORE_Kestrel__Certificates__Default__Password=YOUR_CERT_PASSWORD
+      - ASPNETCORE_Kestrel__Certificates__Default__Path=/https/aspnetapp.pfx
+      - CORS_ORIGINS=http://localhost:5000;http://host.docker.internal:5000
+      - CONNECTION_STRING=Host=postgres;Port=5432;Database=estoreProductDB;Username=estoreuser;Password=YOUR_LOCAL_PASSWORD
+      - RedisConnection=redis:6379,ssl=false,password=YOUR_LOCAL_PASSWORD,defaultDatabase=0
+    ports:
+      - '5002:5002'
+      - '7002:7002'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - estore-net
+    volumes:
+      - ~/.aspnet/https:/https:ro
+
+  onlinestore.manager-service:
+    image: ${DOCKER_REGISTRY}/onlinestore.managerservice.api:latest
+    pull_policy: always
+    container_name: onlinestore.managerservice.api
+    environment:
+      - ASPNETCORE_ENVIRONMENT=Development
+      - ASPNETCORE_URLS=http://+:5003;https://+:7003
+      - ASPNETCORE_Kestrel__Certificates__Default__Password=YOUR_CERT_PASSWORD
+      - ASPNETCORE_Kestrel__Certificates__Default__Path=/https/aspnetapp.pfx
+      - KAFKA_BROKERS=kafka:9092
+      - CONSUMER_GROUP=manager-service
+      - SCHEMA_REGISTRY_URL=http://host.docker.internal:8081/
+      - CORS_ORIGINS=http://localhost:5000;http://host.docker.internal:5000
+      - CONNECTION_STRING=Host=postgres;Port=5432;Database=estoreManagerDB;Username=estoreuser;Password=YOUR_LOCAL_PASSWORD
+    ports:
+      - '5003:5003'
+      - '7003:7003'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks:
+      - estore-net
+    volumes:
+      - ~/.aspnet/https:/https:ro
+
+  onlinestore.order-service:
+    image: ${DOCKER_REGISTRY}/onlinestore.orderservice.api:latest
+    pull_policy: always
+    container_name: onlinestore.orderservice.api
+    environment:
+      - ASPNETCORE_ENVIRONMENT=Development
+      - ASPNETCORE_URLS=http://+:5004;
+      - MNG_GRPC_URL=https://onlinestore.manager-service:7003/
+      - PRODUCT_GRPC_URL=https://onlinestore.product-service:7002/
+      - KAFKA_BROKERS=kafka:9092
+      - CONSUMER_GROUP=manager-service
+      - SCHEMA_REGISTRY_URL=http://host.docker.internal:8081/
+      - CORS_ORIGINS=http://localhost:5000;http://host.docker.internal:5000
+      - CONNECTION_STRING=Host=postgres;Port=5432;Database=estoreOrderDB;Username=estoreuser;Password=YOUR_LOCAL_PASSWORD
+    ports:
+      - '5004:5004'
+      - '7004:7004'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks:
+      - estore-net
+
+  onlinestore.gateway-service:
+    image: ${DOCKER_REGISTRY}/onlinestore.gateway.api:latest
+    pull_policy: always
+    container_name: onlinestore.gateway.api
+    environment:
+      - ASPNETCORE_ENVIRONMENT=Docker
+      - ASPNETCORE_URLS=http://+:5000;https://+:7000
+      - ASPNETCORE_Kestrel__Certificates__Default__Password=YOUR_CERT_PASSWORD
+      - ASPNETCORE_Kestrel__Certificates__Default__Path=/https/aspnetapp.pfx
+      - CORS_ORIGINS=http://localhost:8080;http://host.docker.internal:8080
+      - AUTH_SERVICE_URL=http://onlinestore.auth-service:5001/api/auth-service/graphql/
+      - PRODUCT_SERVICE_URL=http://onlinestore.product-service:5002/api/product-service/graphql/
+      - MANAGER_SERVICE_URL=http://onlinestore.manager-service:5003/api/manager-service/graphql/
+      - ORDER_SERVICE_URL=http://onlinestore.order-service:5004/api/order-service/graphql/
+    ports:
+      - '5000:5000'
+      - '7000:7000'
+    depends_on:
+      onlinestore.auth-service:
+        condition: service_started
+      onlinestore.product-service:
+        condition: service_started
+      onlinestore.manager-service:
+        condition: service_started
+      onlinestore.order-service:
+        condition: service_started
+    networks:
+      - estore-net
+    volumes:
+      - ~/.aspnet/https:/https:ro
+
+  onlinestore.ui-service:
+    image: ${DOCKER_REGISTRY}/onlinestore.estore.ui:latest
+    pull_policy: always
+    container_name: onlinestore.estore.ui
+    environment:
+      - VITE_GATEWAY=http://localhost:5000/gateway/graphql/
+    command: ["npm", "run", "dev"]
+    ports:
+      - '8080:8080'
+    depends_on:
+      onlinestore.gateway-service:
+        condition: service_started
+    networks:
+      - estore-net
+
+  kafdrop:
+    image: obsidiandynamics/kafdrop
+    container_name: kafdrop
+    restart: "no"
+    ports:
+      - "9000:9000"
+    environment:
+      KAFKA_BROKERCONNECT: "kafka:9092"
+    depends_on:
+      - "kafka"
+    networks:
+      - estore-net
+
+volumes:
+  postgres_data:
+  kafka_data:
+  redis_data:
+
+networks:
+  estore-net:
+    driver: bridge
